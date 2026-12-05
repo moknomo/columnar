@@ -4,6 +4,8 @@
 // Regression test for the 8-bit scalar quantization distance kernels: the SIMD kernels of the current build
 // (SSE / AVX2 / AVX-512) must give exactly the scalar result for every dimension, for extreme values, and must not
 // read past the end of a vector. The distance functions of the 8-bit spaces must match the reference formulas.
+// In the AVX-512 build the AVX512-VNNI dot product and the VNNI inner product distance function are checked the same
+// way for every dimension when the CPU has VNNI (reported as skipped otherwise), and so is the AVX-512BW dot product.
 
 #include "space.h"
 
@@ -138,7 +140,75 @@ static bool CheckKernels ( const GuardedBuffer_c & tBufA, const GuardedBuffer_c 
 				std::fprintf ( stderr, "FAILED: IP dim=%zu mode=%d got %d expected %d\n", uDim, iMode, iIP, iIPRef );
 				return false;
 			}
+
+			int iIPNoVNNI = IP8BitKernelNoVNNI ( pA, pB, uDim );
+			if ( iIPNoVNNI!=iIPRef )
+			{
+				std::fprintf ( stderr, "FAILED: IP (no VNNI) dim=%zu mode=%d got %d expected %d\n", uDim, iMode, iIPNoVNNI, iIPRef );
+				return false;
+			}
 		}
+
+	return true;
+}
+
+
+static bool IsVNNIAvailable ( const GuardedBuffer_c & tBufA, const GuardedBuffer_c & tBufB )
+{
+	uint8_t * pA = tBufA.Get ( 1 );
+	uint8_t * pB = tBufB.Get ( 1 );
+	pA[0] = pB[0] = 0;
+	int iDummy = 0;
+	return IP8BitKernelVNNI ( pA, pB, 1, iDummy );
+}
+
+
+// the VNNI kernel and the VNNI distance function for every length, including the ones the IP space leaves to the
+// regular kernel
+static bool CheckVNNI ( const GuardedBuffer_c & tBufA, const GuardedBuffer_c & tBufB )
+{
+	std::mt19937 tRng ( 9 );
+	for ( size_t uDim = 1; uDim <= MAX_DIM; uDim++ )
+		for ( int iMode = 0; iMode < 4; iMode++ )
+		{
+			uint8_t * pA = tBufA.Get ( uDim );
+			uint8_t * pB = tBufB.Get ( uDim );
+			FillValues ( pA, pB, uDim, iMode, tRng );
+
+			int iIP = 0;
+			IP8BitKernelVNNI ( pA, pB, uDim, iIP );
+			int iIPRef = IP8BitReference ( pA, pB, uDim );
+			if ( iIP!=iIPRef )
+			{
+				std::fprintf ( stderr, "FAILED: IP VNNI dim=%zu mode=%d got %d expected %d\n", uDim, iMode, iIP, iIPRef );
+				return false;
+			}
+		}
+
+	// distance function: the same layout as the IP space (float correction + codes), unaligned starts
+	DistFuncParamIP_t tParam;
+	tParam.m_fK = 0.5f;
+	tParam.m_fB = 0.25f;
+	for ( size_t uDim = 1; uDim <= MAX_DIM; uDim++ )
+	{
+		int iMode = int ( uDim % 4 );
+		tParam.m_uDim = uDim;
+		uint8_t * pA = tBufA.Get ( uDim + sizeof(float) );
+		uint8_t * pB = tBufB.Get ( uDim + sizeof(float) );
+		FillValues ( pA + sizeof(float), pB + sizeof(float), uDim, iMode, tRng );
+		float fCorrA = 0.125f * float ( uDim % 7 ), fCorrB = -0.5f;
+		memcpy ( pA, &fCorrA, sizeof(float) );
+		memcpy ( pB, &fCorrB, sizeof(float) );
+
+		float fGot = 0.0f;
+		IP8BitDistanceVNNI ( pA, pB, tParam, fGot );
+		float fExpected = ( tParam.m_fK * float ( IP8BitReference ( pA + sizeof(float), pB + sizeof(float), uDim ) ) + tParam.m_fB ) + fCorrA + fCorrB;
+		if ( fGot!=fExpected )
+		{
+			std::fprintf ( stderr, "FAILED: IP VNNI distance dim=%zu mode=%d got %f expected %f\n", uDim, iMode, fGot, fExpected );
+			return false;
+		}
+	}
 
 	return true;
 }
@@ -213,6 +283,21 @@ int main()
 
 	if ( !CheckSpaces ( tBufA, tBufB ) )
 		return 1;
+
+	if ( IsVNNIAvailable ( tBufA, tBufB ) )
+	{
+		if ( !CheckVNNI ( tBufA, tBufB ) )
+			return 1;
+
+		size_t uFirst = 0;
+		for ( size_t uDim = 1; uDim <= MAX_DIM && !uFirst; uDim++ )
+			if ( IP8BitSpaceUsesVNNI ( uDim ) )
+				uFirst = uDim;
+
+		std::printf ( "checked: AVX512-VNNI dot product and distance function, dims 1..%zu; the IP space uses it from dim %zu\n", MAX_DIM, uFirst );
+	}
+	else
+		std::printf ( "SKIPPED: AVX512-VNNI dot product is not available in this build or on this CPU\n" );
 
 	std::printf ( "OK\n" );
 	return 0;

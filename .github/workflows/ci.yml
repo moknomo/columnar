@@ -107,6 +107,8 @@ jobs:
           done
           if [ -z "$missing" ]; then
             run_knn_tests build_avx512 -DUSE_AVX512=ON
+            # the AVX512-VNNI dot product is checked by knn_space_8bit only on CPUs that have it
+            grep -qw avx512_vnni /proc/cpuinfo || echo "::warning title=AVX512-VNNI kernel not tested::runner CPU lacks avx512_vnni; the VNNI dot product was skipped in this run"
           else
             echo "::warning title=AVX-512 KNN tests skipped::runner CPU lacks$missing; the AVX-512 kernels were not tested in this run"
           fi
@@ -162,8 +164,8 @@ jobs:
 
       - name: Build AVX-512 knn library and 8-bit kernel test
         # The shipped AVX-512 DLL is an external project that this job does not build, so the USE_AVX512 code
-        # paths (/arch:AVX512 intrinsics, masked loads) and the _WIN32 branch of the test (VirtualAlloc guard page)
-        # are compiled here. Cross-compiled from Linux, so the test is built but not run.
+        # paths (/arch:AVX512 intrinsics, masked loads, the AVX512-VNNI kernel with its __cpuidex check) and the _WIN32
+        # branch of the test (VirtualAlloc guard page) are compiled here. Cross-compiled from Linux, so the test is built but not run.
         run: |
           cmake -B build_avx512 -DBUILD_TESTING=ON -DUSE_AVX512=ON -G "Ninja Multi-Config"
           cmake --build build_avx512 --config RelWithDebInfo --target knn_lib knn_space_8bit_test --parallel

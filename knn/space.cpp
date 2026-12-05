@@ -25,6 +25,29 @@
 
 #include <cstring>
 
+// AVX512-VNNI dot product for the 8-bit inner product (see IP8BitVNNI). AVX512-VNNI is not part of x86-64-v4 (the
+// AVX-512 build target), so the kernel is compiled with a target attribute and selected at runtime. The condition and
+// the system headers are here, outside the namespace.
+#if defined(USE_AVX512) && !defined(USE_SIMDE) && ( defined(__x86_64__) || defined(_M_X64) ) && ( ( defined(__clang__) && __clang_major__>=6 ) || ( !defined(__clang__) && defined(__GNUC__) && __GNUC__>=8 ) || ( !defined(__clang__) && defined(_MSC_VER) && _MSC_VER>=1920 ) )
+	#define KNN_8BIT_VNNI 1
+	#include <immintrin.h>
+	#if defined(_MSC_VER)
+		#include <intrin.h>		// __cpuidex
+	#endif
+	#if defined(__GNUC__) || defined(__clang__)
+		#define KNN_TARGET_VNNI __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni")))
+		#if defined(_MSC_VER)
+			// clang-cl's <immintrin.h> pulls in only the intrinsics of the features enabled on the command line
+			// (/arch:AVX512 has no VNNI), so the VNNI header is included explicitly
+			#include <avx512vnniintrin.h>
+		#else
+			#include <cpuid.h>
+		#endif
+	#else
+		#define KNN_TARGET_VNNI
+	#endif
+#endif
+
 namespace knn
 {
 
@@ -529,11 +552,95 @@ static FORCE_INLINE int Kernel8Bit ( const uint8_t * pV1, const uint8_t * pV2, s
 #endif
 
 
+#if defined(KNN_8BIT_VNNI)
+
+// Only the inner product uses VNNI: for L2 the BW kernel is as fast (vpdpwssd would only fuse madd+add there).
+// The daemon loads the AVX-512 library only when the OS saves ZMM state, so only the CPUID feature bit is checked.
+static bool Is8BitVNNISupportedImpl()
+{
+#if defined(_MSC_VER)
+	int dInfo[4];
+	__cpuidex ( dInfo, 0, 0 );
+	if ( dInfo[0] < 7 )
+		return false;
+
+	__cpuidex ( dInfo, 7, 0 );
+	return ( dInfo[2] & ( 1 << 11 ) )!=0;		// ECX bit 11: AVX512_VNNI
+#else
+	unsigned int uEAX, uEBX, uECX, uEDX;
+	if ( __get_cpuid_max ( 0, nullptr ) < 7 )
+		return false;
+
+	__cpuid_count ( 7, 0, uEAX, uEBX, uECX, uEDX );
+	return ( uECX & ( 1u << 11 ) )!=0;			// ECX bit 11: AVX512_VNNI
+#endif
+}
+
+
+static bool Is8BitVNNISupported()
+{
+	static bool bSupported = Is8BitVNNISupportedImpl();
+	return bSupported;
+}
+
+// The 8-bit IP space uses the VNNI kernel from this length on: below it the two 512-bit reductions cost more than
+// vpdpbusd saves (measured at 64..112 bytes). Tuned on one microarchitecture only (Sapphire Rapids); it can be set at
+// compile time (-DKNN_VNNI_8BIT_MIN_LEN=...) to measure other CPUs.
+#ifndef KNN_VNNI_8BIT_MIN_LEN
+	#define KNN_VNNI_8BIT_MIN_LEN 128
+#endif
+static const size_t VNNI_8BIT_MIN_LEN = KNN_VNNI_8BIT_MIN_LEN;
+
+// vpdpbusd multiplies unsigned by signed bytes, so b is shifted into the signed range:
+// a.b = sum a*(b-128) + 128*sum a, where (b^0x80) reinterpreted as int8 is b-128 and sum a comes from vpsadbw.
+// The int32 lanes cannot overflow: |a*(b-128)| <= 255*128 per byte, dimensions are far below 2^31/(255*128).
+// Masked-out tail lanes load a=0, so their products are zero whatever b is. Dropping the tail code for lengths that
+// are a multiple of 64 gives no measurable gain, so there is a single variant.
+KNN_TARGET_VNNI static FORCE_INLINE int IP8BitVNNI ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty )
+{
+	const __m512i iFlip = _mm512_set1_epi8 ( (char)0x80 );
+	const __m512i iZero = _mm512_setzero_si512();
+	__m512i iDot0 = iZero;
+	__m512i iDot1 = iZero;
+	__m512i iSumA = iZero;
+	size_t i = 0;
+	for ( ; i + 128 <= uQty; i += 128 )
+	{
+		__m512i iA0 = _mm512_loadu_si512 ( pV1 + i );
+		__m512i iA1 = _mm512_loadu_si512 ( pV1 + i + 64 );
+		iDot0 = _mm512_dpbusd_epi32 ( iDot0, iA0, _mm512_xor_si512 ( _mm512_loadu_si512 ( pV2 + i ), iFlip ) );
+		iDot1 = _mm512_dpbusd_epi32 ( iDot1, iA1, _mm512_xor_si512 ( _mm512_loadu_si512 ( pV2 + i + 64 ), iFlip ) );
+		iSumA = _mm512_add_epi64 ( iSumA, _mm512_add_epi64 ( _mm512_sad_epu8 ( iA0, iZero ), _mm512_sad_epu8 ( iA1, iZero ) ) );
+	}
+
+	if ( i + 64 <= uQty )
+	{
+		__m512i iA = _mm512_loadu_si512 ( pV1 + i );
+		iDot0 = _mm512_dpbusd_epi32 ( iDot0, iA, _mm512_xor_si512 ( _mm512_loadu_si512 ( pV2 + i ), iFlip ) );
+		iSumA = _mm512_add_epi64 ( iSumA, _mm512_sad_epu8 ( iA, iZero ) );
+		i += 64;
+	}
+
+	if ( i<uQty )
+	{
+		__mmask64 tMask = TailMask64 ( uQty - i );
+		__m512i iA = _mm512_maskz_loadu_epi8 ( tMask, pV1 + i );
+		iDot1 = _mm512_dpbusd_epi32 ( iDot1, iA, _mm512_xor_si512 ( _mm512_maskz_loadu_epi8 ( tMask, pV2 + i ), iFlip ) );
+		iSumA = _mm512_add_epi64 ( iSumA, _mm512_sad_epu8 ( iA, iZero ) );
+	}
+
+	return _mm512_reduce_add_epi32 ( _mm512_add_epi32 ( iDot0, iDot1 ) ) + 128*(int)_mm512_reduce_add_epi64 ( iSumA );
+}
+
+#endif // KNN_8BIT_VNNI
+
+
 enum class Variant8Bit_e
 {
 	SCALAR,		// short vectors
 	SIMD,		// any length
-	SIMD_X16	// length is a multiple of 16: no tail code
+	SIMD_X16,	// length is a multiple of 16: no tail code
+	VNNI		// AVX512-VNNI dot product, length >= VNNI_8BIT_MIN_LEN (inner product only)
 };
 
 
@@ -584,6 +691,21 @@ struct L2Sqr8BitDistance_T
 };
 
 
+// the 8-bit IP codes follow the float correction
+static FORCE_INLINE const uint8_t * IP8BitCodes ( const void * pVect )
+{
+	return (const uint8_t*)pVect + sizeof(float);
+}
+
+// IP distance from the per-vector float corrections and the integer dot product of the codes; shared by all kernel
+// variants. The corrections are loaded by the caller before the dot product (loading them after it was measurably
+// slower for short vectors with Clang).
+static FORCE_INLINE float IP8BitDistance ( const DistFuncParamIP_t * pParam, float fVect1B, float fVect2B, int iDotProduct )
+{
+	return pParam->CalcIP ( iDotProduct ) + fVect1B + fVect2B;
+}
+
+
 template <Variant8Bit_e VARIANT>
 struct IP8BitDistance_T
 {
@@ -592,10 +714,37 @@ struct IP8BitDistance_T
 		auto pDistFuncParam = (const DistFuncParamIP_t*)pParam;
 		float fVect1B = LoadUnalignedFloat ( pVect1 );
 		float fVect2B = LoadUnalignedFloat ( pVect2 );
-		int iDotProduct = Run8Bit<false,VARIANT> ( (const uint8_t*)pVect1 + sizeof(float), (const uint8_t*)pVect2 + sizeof(float), pDistFuncParam->m_uDim );
-		return pDistFuncParam->CalcIP ( iDotProduct ) + fVect1B + fVect2B;
+		return IP8BitDistance ( pDistFuncParam, fVect1B, fVect2B, Run8Bit<false,VARIANT> ( IP8BitCodes ( pVect1 ), IP8BitCodes ( pVect2 ), pDistFuncParam->m_uDim ) );
 	}
 };
+
+#if defined(KNN_8BIT_VNNI)
+// differs only in the kernel; the target attribute lets the VNNI kernel be inlined here
+template <>
+struct IP8BitDistance_T<Variant8Bit_e::VNNI>
+{
+	KNN_TARGET_VNNI static float Run ( const void * __restrict pVect1, const void * __restrict pVect2, size_t, size_t, const void * __restrict pParam )
+	{
+		auto pDistFuncParam = (const DistFuncParamIP_t*)pParam;
+		float fVect1B = LoadUnalignedFloat ( pVect1 );
+		float fVect2B = LoadUnalignedFloat ( pVect2 );
+		return IP8BitDistance ( pDistFuncParam, fVect1B, fVect2B, IP8BitVNNI ( IP8BitCodes ( pVect1 ), IP8BitCodes ( pVect2 ), pDistFuncParam->m_uDim ) );
+	}
+};
+#endif
+
+// The inner product takes the VNNI kernel when the CPU has it and the vector is long enough, otherwise the same
+// variants as L2. L2 never instantiates the VNNI variant.
+template <template <Variant8Bit_e> typename FUNC>
+static auto SelectIP8BitVariant ( size_t uDim )
+{
+#if defined(KNN_8BIT_VNNI)
+	if ( uDim>=VNNI_8BIT_MIN_LEN && Is8BitVNNISupported() )
+		return &FUNC<Variant8Bit_e::VNNI>::Run;
+#endif
+
+	return Select8BitVariant<FUNC> ( uDim );
+}
 
 #if defined(KNN_TESTING)
 // exact integer results of the kernels the 8-bit spaces use, for the knn_space_8bit test (not built into the library)
@@ -608,9 +757,58 @@ int L2Sqr8BitKernel ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty )
 }
 
 
+#if defined(KNN_8BIT_VNNI)
+template <> struct IP8BitKernel_T<Variant8Bit_e::VNNI> { KNN_TARGET_VNNI static int Run ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty ) { return IP8BitVNNI ( pV1, pV2, uQty ); } };
+#endif
+
+// what the IP space uses (VNNI when available)
 int IP8BitKernel ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty )
 {
+	return SelectIP8BitVariant<IP8BitKernel_T> ( uQty ) ( pV1, pV2, uQty );
+}
+
+// the same without VNNI, so the AVX-512BW kernel stays covered on VNNI CPUs
+int IP8BitKernelNoVNNI ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty )
+{
 	return Select8BitVariant<IP8BitKernel_T> ( uQty ) ( pV1, pV2, uQty );
+}
+
+// the VNNI kernel for any length (also below VNNI_8BIT_MIN_LEN); false if this build or CPU has no VNNI
+bool IP8BitKernelVNNI ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty, int & iResult )
+{
+#if defined(KNN_8BIT_VNNI)
+	if ( !Is8BitVNNISupported() )
+		return false;
+
+	iResult = IP8BitKernel_T<Variant8Bit_e::VNNI>::Run ( pV1, pV2, uQty );
+	return true;
+#else
+	return false;
+#endif
+}
+
+// the VNNI IP distance function for any dimension (also below VNNI_8BIT_MIN_LEN); false if this build or CPU has no VNNI
+bool IP8BitDistanceVNNI ( const void * pVect1, const void * pVect2, const DistFuncParamIP_t & tParam, float & fResult )
+{
+#if defined(KNN_8BIT_VNNI)
+	if ( !Is8BitVNNISupported() )
+		return false;
+
+	fResult = IP8BitDistance_T<Variant8Bit_e::VNNI>::Run ( pVect1, pVect2, 0, 0, &tParam );
+	return true;
+#else
+	return false;
+#endif
+}
+
+// whether the IP space picks the VNNI kernel for this dimension
+bool IP8BitSpaceUsesVNNI ( size_t uDim )
+{
+#if defined(KNN_8BIT_VNNI)
+	return uDim>=VNNI_8BIT_MIN_LEN && Is8BitVNNISupported();
+#else
+	return false;
+#endif
 }
 #endif
 
@@ -719,7 +917,7 @@ IPSpace8BitFloat_c::IPSpace8BitFloat_c ( size_t uDim )
 	: Space_c ( uDim )
 {
 	m_tDistFuncParam.m_uDim = uDim;
-	m_fnDist = Select8BitVariant<IP8BitDistance_T> ( uDim );
+	m_fnDist = SelectIP8BitVariant<IP8BitDistance_T> ( uDim );
 }
 
 

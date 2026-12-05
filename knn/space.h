@@ -182,6 +182,10 @@ struct DistFuncParamBinary_t
 // exact integer results of the 8-bit scalar quantization kernels (same variant selection as the spaces); tests only
 int		L2Sqr8BitKernel ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty );
 int		IP8BitKernel ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty );
+int		IP8BitKernelNoVNNI ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty );
+bool	IP8BitKernelVNNI ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty, int & iResult );
+bool	IP8BitDistanceVNNI ( const void * pVect1, const void * pVect2, const DistFuncParamIP_t & tParam, float & fResult );
+bool	IP8BitSpaceUsesVNNI ( size_t uDim );
 #endif
 
 float	IPFloatDistance ( const void * pVect1, const void * pVect2, size_t uRowID1, size_t uRowID2, const void * pParam );
